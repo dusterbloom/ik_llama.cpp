@@ -135,6 +135,301 @@ static __global__ void cpy_f32_q(const char * cx, char * cdst_direct, const int 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
+// ---------------------------------------------------------------------------
+// Warp-cooperative quantization kernels (128 threads = 4 warps per block)
+// Each warp handles exactly one quantization block of QK=32 elements.
+// ---------------------------------------------------------------------------
+
+// Q8_0: each lane stores 1 int8, lane 0 writes scale
+static __device__ void quantize_warp_q8_0(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    float amax = fabsf(v);
+    amax = warp_reduce_max(amax);
+    const float d   = amax / 127.0f;
+    const float id  = (d != 0.0f) ? 1.0f / d : 0.0f;
+    const int8_t q  = (int8_t)roundf(v * id);
+
+    block_q8_0 * blk = (block_q8_0 *)dst_block;
+    blk->qs[lane] = q;
+    if (lane == 0) {
+        blk->d = __float2half(d);
+    }
+}
+
+// Q4_0: lanes 0..15 pack low nibble, lanes 16..31 pack high nibble
+// vmax = lane with maximum absolute value drives scale (sign-aware like original)
+static __device__ void quantize_warp_q4_0(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    // Find vmax (value with largest abs, preserving sign) via warp reduction
+    float amax_val = fabsf(v);
+    float amax = amax_val;
+    amax = warp_reduce_max(amax);
+    // Reconstruct vmax: original code uses vmax = value where |v| is max,
+    // then d = vmax / -8.  We need the signed value.
+    // Use __shfl to propagate: each lane checks if its amax_val == amax, take its v.
+    // Since multiple lanes may have the same amax, use __ballot + __shfl_sync.
+    uint32_t mask = __ballot_sync(0xffffffff, amax_val == amax);
+    int src_lane = __ffs(mask) - 1; // lowest-index lane with amax
+    float vmax = __shfl_sync(0xffffffff, v, src_lane);
+    const float d  = vmax / -8.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    // Each lane computes its nibble
+    const float x_scaled = v * id;
+    const uint8_t xi = (uint8_t)min(15, (int)(x_scaled + 8.5f));
+
+    // Exchange nibbles between lane pairs: lane j <-> lane j+16
+    uint8_t xi_hi = (uint8_t)__shfl_sync(0xffffffff, (int)xi, (lane + QK4_0 / 2) % WARP_SIZE);
+    block_q4_0 * blk = (block_q4_0 *)dst_block;
+    if (lane < QK4_0 / 2) {
+        blk->qs[lane] = (xi & 0x0f) | (xi_hi << 4);
+    }
+    if (lane == 0) {
+        blk->d = __float2half(d);
+    }
+}
+
+// Q4_1: min/max based
+static __device__ void quantize_warp_q4_1(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    // warp min/max reduction
+    float vmin = v, vmax = v;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        float other_min = __shfl_xor_sync(0xffffffff, vmin, mask);
+        float other_max = __shfl_xor_sync(0xffffffff, vmax, mask);
+        vmin = fminf(vmin, other_min);
+        vmax = fmaxf(vmax, other_max);
+    }
+    const float d  = (vmax - vmin) / 15.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    const float x_scaled = (v - vmin) * id;
+    const uint8_t xi = (uint8_t)min(15, (int)(x_scaled + 0.5f));
+
+    uint8_t xi_hi = (uint8_t)__shfl_sync(0xffffffff, (int)xi, (lane + QK4_1 / 2) % WARP_SIZE);
+    block_q4_1 * blk = (block_q4_1 *)dst_block;
+    if (lane < QK4_1 / 2) {
+        blk->qs[lane] = (xi & 0x0f) | (xi_hi << 4);
+    }
+    if (lane == 0) {
+        blk->dm.x = d;
+        blk->dm.y = vmin;
+    }
+}
+
+// Q5_0: 5-bit signed symmetric
+static __device__ void quantize_warp_q5_0(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    float amax_val = fabsf(v);
+    float amax = amax_val;
+    amax = warp_reduce_max(amax);
+    uint32_t mask = __ballot_sync(0xffffffff, amax_val == amax);
+    int src_lane = __ffs(mask) - 1;
+    float vmax = __shfl_sync(0xffffffff, v, src_lane);
+    const float d  = vmax / -16.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    const float x_scaled = v * id;
+    const uint8_t xi = (uint8_t)min(31, (int)(x_scaled + 16.5f));
+
+    uint8_t xi_hi = (uint8_t)__shfl_sync(0xffffffff, (int)xi, (lane + QK5_0 / 2) % WARP_SIZE);
+    block_q5_0 * blk = (block_q5_0 *)dst_block;
+    if (lane < QK5_0 / 2) {
+        blk->qs[lane] = (xi & 0x0f) | ((xi_hi & 0x0f) << 4);
+    }
+    // Reconstruct qh: bit j from lane j (bit 4 of xi_lo), bit j+16 from lane j+16 (bit 4 of xi_hi)
+    // qh is a uint32_t stored in 4 bytes; lane 0 assembles it
+    uint32_t my_hbit = (uint32_t)((xi >> 4) & 1);
+    // Collect all 32 hi-bits into a single uint32 via warp vote
+    uint32_t qh = __ballot_sync(0xffffffff, my_hbit);
+    // But ballot gives bit[lane]=1 if my_hbit!=0. That's not the right layout.
+    // The original layout: qh bit j = hi-bit of lane j (lanes 0..15 = first half,
+    // lanes 16..31 = second half, same j index as qs).
+    // __ballot_sync gives bit[lane_id] set if predicate true -> that IS the right layout.
+    if (lane == 0) {
+        memcpy(blk->qh, &qh, sizeof(qh));
+        blk->d = __float2half(d);
+    }
+}
+
+// Q5_1: 5-bit unsigned min/max based
+static __device__ void quantize_warp_q5_1(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    float vmin = v, vmax = v;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        float om = __shfl_xor_sync(0xffffffff, vmin, mask);
+        float ox = __shfl_xor_sync(0xffffffff, vmax, mask);
+        vmin = fminf(vmin, om);
+        vmax = fmaxf(vmax, ox);
+    }
+    const float d  = (vmax - vmin) / 31.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    const float x_scaled = (v - vmin) * id;
+    const uint8_t xi = (uint8_t)(x_scaled + 0.5f);
+
+    uint8_t xi_hi = (uint8_t)__shfl_sync(0xffffffff, (int)xi, (lane + QK5_1 / 2) % WARP_SIZE);
+    block_q5_1 * blk = (block_q5_1 *)dst_block;
+    if (lane < QK5_1 / 2) {
+        blk->qs[lane] = (xi & 0x0f) | ((xi_hi & 0x0f) << 4);
+    }
+    uint32_t my_hbit = (uint32_t)((xi >> 4) & 1);
+    uint32_t qh = __ballot_sync(0xffffffff, my_hbit);
+    if (lane == 0) {
+        memcpy(blk->qh, &qh, sizeof(qh));
+        blk->dm.x = d;
+        blk->dm.y = vmin;
+    }
+}
+
+// Q6_0: 6-bit signed symmetric
+// qh layout for pair j (j in 0..15, lo=j, hi=j+16):
+//   qs[j]  = (xi_lo & 0xf) | ((xi_hi & 0xf) << 4)
+//   h_j    = (xi_lo >> 4) | ((xi_hi >> 4) << 2)   -- 4-bit value
+//   qh[j%8] lo nibble (j in 0..7), qh[j-8] hi nibble (j in 8..15)
+// => qh[byte] = h_(byte) | (h_(byte+8) << 4)   for byte in 0..7
+static __device__ void quantize_warp_q6_0(
+        const float * vals, char * dst_block) {
+    // QK6_0 = 32, QK6_0/2 = 16, QK6_0/4 = 8
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    float amax_val = fabsf(v);
+    float amax = amax_val;
+    amax = warp_reduce_max(amax);
+    uint32_t ballot = __ballot_sync(0xffffffff, amax_val == amax);
+    int src_lane = __ffs(ballot) - 1;
+    float vmax = __shfl_sync(0xffffffff, v, src_lane);
+    const float d  = vmax / -32.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    const float x_scaled = v * id;
+    const uint8_t xi = (uint8_t)min(63, (int)(x_scaled + 32.5f));
+
+    // Each lane in 0..15 pairs with lane+16 to form one qs byte
+    // Lanes 16..31 provide xi_hi via shuffle
+    uint8_t xi_hi_qs = (uint8_t)__shfl_sync(0xffffffff, (int)xi, lane < 16 ? lane + 16 : lane);
+
+    block_q6_0 * blk = (block_q6_0 *)dst_block;
+    if (lane < QK6_0 / 2) {
+        blk->qs[lane] = (xi & 0x0f) | ((xi_hi_qs & 0x0f) << 4);
+        // h for this j (lane): (xi_lo>>4) | ((xi_hi>>4)<<2)
+        uint8_t h_j = (uint8_t)((xi >> 4) | ((xi_hi_qs >> 4) << 2));
+        // qh[byte] = h_(j) | (h_(j+8) << 4)  where byte = j for j in 0..7
+        // Get h from partner at lane+8 (for j in 0..7) or lane-8 (for j in 8..15)
+        uint8_t h_partner = (uint8_t)__shfl_sync(0x0000ffff, (int)h_j,
+                                                  lane < 8 ? lane + 8 : lane - 8);
+        if (lane < QK6_0 / 4) {
+            // lane 0..7: qh[lane] = h_j (lo nibble) | (h_partner (hi nibble))
+            blk->qh[lane] = (h_j & 0x0f) | ((h_partner & 0x0f) << 4);
+        }
+    }
+    if (lane == 0) {
+        blk->d = __float2half(d);
+    }
+}
+
+// IQ4_NL: non-linear 4-bit with iterative scale refinement
+static __device__ void quantize_warp_iq4_nl(
+        const float * vals, char * dst_block) {
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const float v = vals[lane];
+    float amax_val = fabsf(v);
+    float amax = amax_val;
+    amax = warp_reduce_max(amax);
+    uint32_t ballot = __ballot_sync(0xffffffff, amax_val == amax);
+    int src_lane = __ffs(ballot) - 1;
+    float vmax = __shfl_sync(0xffffffff, v, src_lane);
+    float d_init = vmax / (float)kvalues_iq4nl[0];
+    float id = (d_init != 0.0f) ? 1.0f / d_init : 0.0f;
+
+    // Each lane does best_index lookup
+    const float x_scaled = v * id;
+    const uint8_t xi = (uint8_t)best_index_int8(16, kvalues_iq4nl, x_scaled);
+
+    // Compute sumqx and sumq2 for scale refinement
+    const float qval = (float)kvalues_iq4nl[xi];
+    const float w = v * v;
+    float sumqx_lane = w * qval * v;
+    float sumq2_lane = w * qval * qval;
+    // Warp-reduce sums
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sumqx_lane += __shfl_xor_sync(0xffffffff, sumqx_lane, mask);
+        sumq2_lane += __shfl_xor_sync(0xffffffff, sumq2_lane, mask);
+    }
+    const float d_final = (sumq2_lane > 0.0f) ? sumqx_lane / sumq2_lane : d_init;
+
+    uint8_t xi_hi = (uint8_t)__shfl_sync(0xffffffff, (int)xi, (lane + QK4_NL / 2) % WARP_SIZE);
+    block_iq4_nl * blk = (block_iq4_nl *)dst_block;
+    if (lane < QK4_NL / 2) {
+        blk->qs[lane] = (xi & 0x0f) | (xi_hi << 4);
+    }
+    if (lane == 0) {
+        blk->d = __float2half(d_final);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic parallel kernel: 128 threads, 4 warps, each warp = 1 quant block
+// ---------------------------------------------------------------------------
+typedef void (*quantize_warp_fn_t)(const float *, char *);
+
+template <int qk, int qblocks_per_cuda_block, quantize_warp_fn_t quantize_warp>
+static __global__ void cpy_f32_q_parallel(
+        const char * cx, char * cdst_direct, const int ne,
+        const int ne00, const int ne01, const int ne02,
+        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int ne10, const int ne11, const int ne12,
+        const int nb10, const int nb11, const int nb12, const int nb13,
+        char ** cdst_indirect, int graph_cpynode_index) {
+
+    char * cdst = (cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index] : cdst_direct;
+
+    const int warp_id  = threadIdx.x / WARP_SIZE;
+    const int lane_id  = threadIdx.x & (WARP_SIZE - 1);
+    const int global_qblock = (int)blockIdx.x * qblocks_per_cuda_block + warp_id;
+
+    // Element index for this lane
+    const int i = global_qblock * qk + lane_id;
+
+    // Guard: entire warp must be in-bounds (quant block must be valid)
+    if (global_qblock * qk >= ne) return;
+
+    // Source offset for this element
+    const int i03 = i / (ne00 * ne01 * ne02);
+    const int i02 = (i - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int i01 = (i - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int i00 = i - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    const int x_offset = i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    // Load source value
+    float val = *(const float *)(cx + x_offset);
+
+    // Destination: the quantized block offset (based on block start element i - lane_id)
+    const int i_base = global_qblock * qk; // = i - lane_id
+    const int i13 = i_base / (ne10 * ne11 * ne12);
+    const int i12 = (i_base - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int i11 = (i_base - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int i10 = i_base - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    const int dst_offset = (i10/qk)*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+    // Each warp uses shared memory for its 32 floats
+    __shared__ float smem[qblocks_per_cuda_block * WARP_SIZE];
+    smem[threadIdx.x] = val;
+    __syncwarp();
+
+    // Call the warp-cooperative quantize function
+    // vals points to this warp's slice of shared memory
+    quantize_warp(smem + warp_id * WARP_SIZE, cdst + dst_offset);
+}
+
 template <cpy_kernel_t cpy_blck, int qk>
 static __global__ void cpy_q_f32(const char * cx, char * cdst_direct, const int ne,
                                  const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
@@ -161,6 +456,80 @@ static __global__ void cpy_q_f32(const char * cx, char * cdst_direct, const int 
     const int dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
+}
+
+// ---------------------------------------------------------------------------
+// Warp-cooperative dequantization kernels (128 threads = 4 warps per block)
+// Each warp handles exactly one dequantization block of QK=32 elements.
+// Each lane dequantizes one element and writes one float to the output.
+// No shared memory needed — reads directly from quantized block, writes f32.
+//
+// direct_index=false (nibble/bit types Q4_x, Q5_x, Q6_0, IQ4_NL):
+//   qs[] stores pairs: qs[j] holds elements j (lo) and j+qk/2 (hi).
+//   iqs=j for lanes 0..qk/2-1 (take .x), iqs=j-qk/2 for lanes qk/2..qk-1 (take .y).
+//
+// direct_index=true (byte type Q8_0):
+//   qs[j] stores element j directly.
+//   All lanes use iqs=lane_id and take .x.
+// ---------------------------------------------------------------------------
+
+// dst_t is float or half
+template <dequantize_kernel_t dequant, int qk, int qblocks_per_cuda_block, typename dst_t, bool direct_index = false>
+static __global__ void cpy_q_f32_parallel(
+        const char * cx, char * cdst_direct, const int ne,
+        const int ne00, const int ne01, const int ne02,
+        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int ne10, const int ne11, const int ne12,
+        const int nb10, const int nb11, const int nb12, const int nb13,
+        char ** cdst_indirect, int graph_cpynode_index) {
+
+    char * cdst = (cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index] : cdst_direct;
+
+    const int warp_id  = threadIdx.x / WARP_SIZE;
+    const int lane_id  = threadIdx.x & (WARP_SIZE - 1);
+    const int global_qblock = (int)blockIdx.x * qblocks_per_cuda_block + warp_id;
+
+    // Guard: warp must map to a valid quant block
+    if (global_qblock * qk >= ne) return;
+
+    const int i_base = global_qblock * qk;  // first element of this quant block
+    const int i = i_base + lane_id;         // element index for this lane
+
+    // Source: quant block address (based on block start element)
+    const int i03 = i_base / (ne00 * ne01 * ne02);
+    const int i02 = (i_base - i03*ne00*ne01*ne02) / (ne00*ne01);
+    const int i01 = (i_base - i03*ne00*ne01*ne02 - i02*ne01*ne00) / ne00;
+    const int i00 = i_base - i03*ne00*ne01*ne02 - i02*ne01*ne00 - i01*ne00;
+    // nb00 is the byte stride per quant block (sizeof(block_q*))
+    const int src_offset = (i00/qk)*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
+
+    // Destination: output element for this lane
+    const int i13 = i / (ne10 * ne11 * ne12);
+    const int i12 = (i - i13*ne10*ne11*ne12) / (ne10*ne11);
+    const int i11 = (i - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+    const int i10 = i - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+    const int dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
+
+    dfloat2 dq;
+    float val;
+    if constexpr (direct_index) {
+        // Q8_0: qs[j] = element j; each lane uses iqs=lane_id, takes .x
+        dequant(cx + src_offset, 0, lane_id, dq);
+        val = (float)dq.x;
+    } else {
+        // Nibble/bit types: qs[j] encodes elements j (lo) and j+qk/2 (hi)
+        // Lanes 0..qk/2-1: iqs=lane_id, take .x (first-half elements)
+        // Lanes qk/2..qk-1: iqs=lane_id-qk/2, take .y (second-half elements)
+        const int iqs = lane_id < qk/2 ? lane_id : lane_id - qk/2;
+        dequant(cx + src_offset, 0, iqs, dq);
+        val = (lane_id < qk/2) ? (float)dq.x : (float)dq.y;
+    }
+
+    if constexpr (std::is_same_v<dst_t, float>) {
+        *((float *)(cdst + dst_offset)) = val;
+    } else {
+        *((half *)(cdst + dst_offset)) = __float2half(val);
+    }
 }
 
 // Copy destination pointers to GPU to be available when pointer indirection is in use
@@ -211,8 +580,9 @@ static void ggml_cpy_f32_q8_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK8_0 == 0);
-    const int num_blocks = ne / QK8_0;
-    cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK8_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK8_0, qblocks_per_block, quantize_warp_q8_0><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -221,8 +591,10 @@ static void ggml_cpy_q8_0_f32_cuda(
     const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q8_0_f32, QK8_0><<<num_blocks, 1, 0, stream>>>
+    GGML_ASSERT(ne % QK8_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK8_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q8_0, QK8_0, qblocks_per_block, float, true><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -231,8 +603,10 @@ static void ggml_cpy_q8_0_f16_cuda(
     const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q8_0_f16, QK8_0><<<num_blocks, 1, 0, stream>>>
+    GGML_ASSERT(ne % QK8_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK8_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q8_0, QK8_0, qblocks_per_block, half, true><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -242,8 +616,9 @@ static void ggml_cpy_f32_q4_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK4_0 == 0);
-    const int num_blocks = ne / QK4_0;
-    cpy_f32_q<cpy_blck_f32_q4_0, QK4_0><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK4_0, qblocks_per_block, quantize_warp_q4_0><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -254,10 +629,12 @@ static void ggml_cpy_q4_0_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_q4_0, QK4_0>, QK4_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q4_0, QK4_0, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_q4_0_f16_cuda(
@@ -267,10 +644,12 @@ static void ggml_cpy_q4_0_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_q4_0, QK4_0>, QK4_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q4_0, QK4_0, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_f32_q4_1_cuda(
@@ -279,8 +658,9 @@ static void ggml_cpy_f32_q4_1_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK4_1 == 0);
-    const int num_blocks = ne / QK4_1;
-    cpy_f32_q<cpy_blck_f32_q4_1, QK4_1><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK4_1, qblocks_per_block, quantize_warp_q4_1><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -291,10 +671,12 @@ static void ggml_cpy_q4_1_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_q4_1, QK4_1>, QK4_1><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_1 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q4_1, QK4_1, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_q4_1_f16_cuda(
@@ -304,10 +686,12 @@ static void ggml_cpy_q4_1_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_q4_1, QK4_1>, QK4_1><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_1 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q4_1, QK4_1, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_iq4_nl_f32_cuda(
@@ -317,10 +701,12 @@ static void ggml_cpy_iq4_nl_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_iq4_nl, QK4_NL>, QK4_NL><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_NL == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_NL + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_iq4_nl, QK4_NL, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_iq4_nl_f16_cuda(
@@ -330,10 +716,12 @@ static void ggml_cpy_iq4_nl_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_iq4_nl, QK4_NL>, QK4_NL><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK4_NL == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_NL + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_iq4_nl, QK4_NL, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
-         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
 static void ggml_cpy_f32_q5_0_cuda(
@@ -342,8 +730,9 @@ static void ggml_cpy_f32_q5_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK5_0 == 0);
-    const int num_blocks = ne / QK5_0;
-    cpy_f32_q<cpy_blck_f32_q5_0, QK5_0><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK5_0, qblocks_per_block, quantize_warp_q5_0><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -354,8 +743,10 @@ static void ggml_cpy_q5_0_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_q5_0, QK5_0>, QK5_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK5_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q5_0, QK5_0, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -367,8 +758,10 @@ static void ggml_cpy_q5_0_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_q5_0, QK5_0>, QK5_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK5_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q5_0, QK5_0, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -379,8 +772,9 @@ static void ggml_cpy_f32_q5_1_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK5_1 == 0);
-    const int num_blocks = ne / QK5_1;
-    cpy_f32_q<cpy_blck_f32_q5_1, QK5_1><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK5_1, qblocks_per_block, quantize_warp_q5_1><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -391,8 +785,10 @@ static void ggml_cpy_q5_1_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_q5_1, QK5_1>, QK5_1><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK5_1 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q5_1, QK5_1, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -404,8 +800,10 @@ static void ggml_cpy_q5_1_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_q5_1, QK5_1>, QK5_1><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK5_1 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK5_1 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q5_1, QK5_1, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -416,8 +814,9 @@ static void ggml_cpy_f32_iq4_nl_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK4_NL == 0);
-    const int num_blocks = ne / QK4_NL;
-    cpy_f32_q<cpy_blck_f32_iq4_nl, QK4_NL><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK4_NL + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK4_NL, qblocks_per_block, quantize_warp_iq4_nl><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -427,8 +826,9 @@ static void ggml_cpy_f32_q6_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK6_0 == 0);
-    const int num_blocks = ne / QK6_0;
-    cpy_f32_q<cpy_blck_f32_q6_0, QK6_0><<<num_blocks, 1, 0, stream>>>
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK6_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_f32_q_parallel<QK6_0, qblocks_per_block, quantize_warp_q6_0><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
 
@@ -439,8 +839,10 @@ static void ggml_cpy_q6_0_f32_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f32<dequantize_q6_0, QK6_0>, QK6_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK6_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK6_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q6_0, QK6_0, qblocks_per_block, float><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -452,8 +854,10 @@ static void ggml_cpy_q6_0_f16_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12,
     const int nb10, const int nb11, const int nb12, const int nb13,
     cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
-    const int num_blocks = ne;
-    cpy_q_f32<cpy_blck_q_f16<dequantize_q6_0, QK6_0>, QK6_0><<<num_blocks, 1, 0, stream>>>(
+    GGML_ASSERT(ne % QK6_0 == 0);
+    constexpr int qblocks_per_block = CUDA_CPY_Q_BLOCK_SIZE / WARP_SIZE;
+    const int num_blocks = (ne / QK6_0 + qblocks_per_block - 1) / qblocks_per_block;
+    cpy_q_f32_parallel<dequantize_q6_0, QK6_0, qblocks_per_block, half><<<num_blocks, CUDA_CPY_Q_BLOCK_SIZE, 0, stream>>>(
         cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
         ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
 }
@@ -707,47 +1111,47 @@ void* ggml_cuda_cpy_fn(const ggml_tensor * src0, ggml_tensor * src1) {
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16) {
         return fast_cpy ? (void *)cpy_flt_contiguous<float, half> : (void*) cpy_flt<cpy_1_flt<float, half>>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q8_0) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q8_0, QK8_0>;
+        return (void*) cpy_f32_q_parallel<QK8_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q8_0>;
     } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q8_0_f32, QK8_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q8_0, QK8_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float, true>;
     } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q8_0_f16, QK8_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q8_0, QK8_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half, true>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q4_0) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q4_0, QK4_0>;
+        return (void*) cpy_f32_q_parallel<QK4_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q4_0>;
     } else if (src0->type == GGML_TYPE_Q4_0 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_q4_0, QK4_0>, QK4_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q4_0, QK4_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_Q4_0 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_q4_0, QK4_0>, QK4_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q4_0, QK4_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q4_1) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q4_1, QK4_1>;
+        return (void*) cpy_f32_q_parallel<QK4_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q4_1>;
     } else if (src0->type == GGML_TYPE_Q4_1 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_q4_1, QK4_1>, QK4_1>;
+        return (void*) cpy_q_f32_parallel<dequantize_q4_1, QK4_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_Q4_1 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_q4_1, QK4_1>, QK4_1>;
+        return (void*) cpy_q_f32_parallel<dequantize_q4_1, QK4_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_IQ4_NL) {
-        return (void*) cpy_f32_q<cpy_blck_f32_iq4_nl, QK4_NL>;
+        return (void*) cpy_f32_q_parallel<QK4_NL, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_iq4_nl>;
     } else if (src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_iq4_nl, QK4_NL>, QK4_NL>;
+        return (void*) cpy_q_f32_parallel<dequantize_iq4_nl, QK4_NL, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_iq4_nl, QK4_NL>, QK4_NL>;
+        return (void*) cpy_q_f32_parallel<dequantize_iq4_nl, QK4_NL, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q5_0) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q5_0, QK5_0>;
+        return (void*) cpy_f32_q_parallel<QK5_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q5_0>;
     } else if (src0->type == GGML_TYPE_Q5_0 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_q5_0, QK5_0>, QK5_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q5_0, QK5_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_Q5_0 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_q5_0, QK5_0>, QK5_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q5_0, QK5_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q5_1) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q5_1, QK5_1>;
+        return (void*) cpy_f32_q_parallel<QK5_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q5_1>;
     } else if (src0->type == GGML_TYPE_Q5_1 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_q5_1, QK5_1>, QK5_1>;
+        return (void*) cpy_q_f32_parallel<dequantize_q5_1, QK5_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_Q5_1 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_q5_1, QK5_1>, QK5_1>;
+        return (void*) cpy_q_f32_parallel<dequantize_q5_1, QK5_1, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q6_0) {
-        return (void*) cpy_f32_q<cpy_blck_f32_q6_0, QK6_0>;
+        return (void*) cpy_f32_q_parallel<QK6_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, quantize_warp_q6_0>;
     } else if (src0->type == GGML_TYPE_Q6_0 && src1->type == GGML_TYPE_F32) {
-        return (void*) cpy_q_f32<cpy_blck_q_f32<dequantize_q6_0, QK6_0>, QK6_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q6_0, QK6_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, float>;
     } else if (src0->type == GGML_TYPE_Q6_0 && src1->type == GGML_TYPE_F16) {
-        return (void*) cpy_q_f32<cpy_blck_q_f16<dequantize_q6_0, QK6_0>, QK6_0>;
+        return (void*) cpy_q_f32_parallel<dequantize_q6_0, QK6_0, CUDA_CPY_Q_BLOCK_SIZE/WARP_SIZE, half>;
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16) {
         return (void*) cpy_flt<cpy_1_flt<half, half>>;
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_BF16) {
