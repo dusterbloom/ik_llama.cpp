@@ -25,6 +25,9 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+// TBQ rotation matrices (precomputed, file scope)
+#include "tbq-rotation-data.h"
+
 // TODO: fix these includes
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
@@ -781,11 +784,15 @@ static bool llama_kv_cache_init(
         buft_layer_count[llama_default_buffer_type_cpu(true)] = n_layer;
     }
 
+    const bool is_tbq = (type_k == GGML_TYPE_TBQ3_0 || type_k == GGML_TYPE_TBQ4_0 ||
+                          type_v == GGML_TYPE_TBQ3_0 || type_v == GGML_TYPE_TBQ4_0);
+
     // create a context for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
     for (auto & it : buft_layer_count) {
         int n_layers = it.second;
-        size_t ctx_mem_size = 8u*n_layers*ggml_tensor_overhead();
+        const size_t n_tbq_extra = is_tbq ? 8 : 0;
+        size_t ctx_mem_size = (8u*n_layers + n_tbq_extra)*ggml_tensor_overhead();
         if (split_cache) ctx_mem_size += 4*model.splits.size()*n_layers*ggml_tensor_overhead();
         struct ggml_init_params params = {
             /*.mem_size   =*/ ctx_mem_size,
@@ -976,6 +983,15 @@ static bool llama_kv_cache_init(
         GGML_ABORT("fatal error");
     }
 
+    // TBQ: create rotation matrices for pre-rotate-queries optimization
+    if (is_tbq && cache.tbq_rotation == nullptr) {
+        ggml_context * rot_ctx = offload ? ctx_map.begin()->second : cache.ctxs.front();
+        cache.tbq_rotation = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, 128, 128);
+        ggml_format_name(cache.tbq_rotation, "tbq_rotation");
+        cache.tbq_rotation_inv = ggml_new_tensor_2d(rot_ctx, GGML_TYPE_F32, 128, 128);
+        ggml_format_name(cache.tbq_rotation_inv, "tbq_rotation_inv");
+    }
+
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto it : ctx_map) {
         ggml_backend_buffer_type_t buft = it.first;
@@ -998,6 +1014,13 @@ static bool llama_kv_cache_init(
     if (split_cache) {
         LLAMA_LOG_INFO("%s: KV cache size per device:\n", __func__);
         for (int i = 0; i < int(mem_split.size()); ++i) printf("    Device %d:  %g MiB\n", i, mem_split[i]/1024./1024.);
+    }
+
+    // TBQ: fill rotation matrices after buffer allocation + clear
+    if (cache.tbq_rotation != nullptr && cache.tbq_rotation->buffer != nullptr) {
+        ggml_backend_tensor_set(cache.tbq_rotation,     TBQ_ROTATION_R,  0, 128 * 128 * sizeof(float));
+        ggml_backend_tensor_set(cache.tbq_rotation_inv, TBQ_ROTATION_RT, 0, 128 * 128 * sizeof(float));
+        LLAMA_LOG_INFO("%s: TBQ rotation matrices initialized (128x128)\n", __func__);
     }
 
 #if 0

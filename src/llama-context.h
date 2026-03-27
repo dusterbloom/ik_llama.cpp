@@ -69,6 +69,10 @@ struct llama_kv_cache {
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
 
+    // TBQ rotation matrices for pre-rotate-queries
+    struct ggml_tensor * tbq_rotation     = nullptr;
+    struct ggml_tensor * tbq_rotation_inv = nullptr;
+
     size_t total_size() const {
         size_t size = 0;
         for (ggml_backend_buffer_t buf : bufs) {
