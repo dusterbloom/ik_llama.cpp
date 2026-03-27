@@ -7,6 +7,7 @@
 
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "tbq-quant.cuh"
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
@@ -2118,6 +2119,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq5_k_r4_cuda;
         case GGML_TYPE_IQ5_KS_R4:
             return dequantize_row_iq5_ks_r4_cuda;
+        case GGML_TYPE_TBQ3_0:
+            return dequantize_row_tbq3_0_cuda_fp32;
+        case GGML_TYPE_TBQ4_0:
+            return dequantize_row_tbq4_0_cuda_fp32;
         default:
             return nullptr;
     }

@@ -350,6 +350,9 @@ bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
         case GGML_TYPE_IQ3_KT:
         case GGML_TYPE_IQ4_KT:
             return true;
+        // TBQ types use dequant-then-matmul path (block-level Hadamard prevents per-element dot product)
+        // case GGML_TYPE_TBQ3_0:
+        // case GGML_TYPE_TBQ4_0:
         default:
             return false;
     }
