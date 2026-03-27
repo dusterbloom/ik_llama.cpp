@@ -17,6 +17,19 @@
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
+// TBQ (TurboQuant) centroid tables for flash attention.
+// Values are stored in SRHT-rotated domain; FA reads them directly (no Hadamard).
+static __constant__ float d_tbq3_centroids_fattn[8] = {
+    -2.1519478649f, -1.3439114671f, -0.7560068854f, -0.2450947664f,
+     0.2450947664f,  0.7560068854f,  1.3439114671f,  2.1519478649f
+};
+static __constant__ float d_tbq4_centroids_fattn[16] = {
+    -2.7643471169f, -2.1048021157f, -1.6544546703f, -1.2904430627f,
+    -0.9718584055f, -0.6794737713f, -0.4023510241f, -0.1332771696f,
+     0.1332771696f,  0.4023510241f,  0.6794737713f,  0.9718584055f,
+     1.2904430627f,  1.6544546703f,  2.1048021157f,  2.7643471169f
+};
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -388,6 +401,99 @@ static __device__ __forceinline__ T vec_dot_fattn_vec_KQ_f16(
     return sum;
 }
 
+template<typename T, int Dk>
+static __device__ __forceinline__ T vec_dot_fattn_vec_KQ_tbq3_0(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+    const block_tbq3_0 * K_tbq3 = (const block_tbq3_0 *) K_c;
+    GGML_UNUSED(Q_q8); GGML_UNUSED(Q_ds_v);
+
+    T sum = 0;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < Dk/2; k_KQ_0 += WARP_SIZE) {
+        const int k_KQ = k_KQ_0 + threadIdx.x;
+        const int elem0 = k_KQ * 2;
+        const int ib = elem0 / QK_TBQ3;
+        const int j0 = elem0 % QK_TBQ3;
+
+        const float norm = __half2float(K_tbq3[ib].norm);
+
+        // Unpack two adjacent 3-bit indices
+        float k0, k1;
+        {
+            const int bit_ofs0 = j0 * 3;
+            const int byte0 = bit_ofs0 / 8;
+            const int pos0  = bit_ofs0 % 8;
+            int idx0 = (K_tbq3[ib].qs[byte0] >> pos0);
+            if (pos0 > 5) idx0 |= ((int)K_tbq3[ib].qs[byte0 + 1]) << (8 - pos0);
+            k0 = d_tbq3_centroids_fattn[idx0 & 0x7] * norm;
+        }
+        {
+            const int bit_ofs1 = (j0 + 1) * 3;
+            const int byte1 = bit_ofs1 / 8;
+            const int pos1  = bit_ofs1 % 8;
+            int idx1 = (K_tbq3[ib].qs[byte1] >> pos1);
+            if (pos1 > 5) idx1 |= ((int)K_tbq3[ib].qs[byte1 + 1]) << (8 - pos1);
+            k1 = d_tbq3_centroids_fattn[idx1 & 0x7] * norm;
+        }
+
+#ifdef FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 * Q_h2 = (const half2 *) Q_v;
+            const half2 kk = make_half2(__float2half(k0), __float2half(k1));
+            sum += __low2half(kk * Q_h2[k_KQ_0/WARP_SIZE]) + __high2half(kk * Q_h2[k_KQ_0/WARP_SIZE]);
+        } else
+#endif
+        {
+            const float2 * Q_f2 = (const float2 *) Q_v;
+            sum += (T)(k0 * Q_f2[k_KQ_0/WARP_SIZE].x + k1 * Q_f2[k_KQ_0/WARP_SIZE].y);
+        }
+    }
+
+    return sum;
+}
+
+template<typename T, int Dk>
+static __device__ __forceinline__ T vec_dot_fattn_vec_KQ_tbq4_0(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+    const block_tbq4_0 * K_tbq4 = (const block_tbq4_0 *) K_c;
+    GGML_UNUSED(Q_q8); GGML_UNUSED(Q_ds_v);
+
+    T sum = 0;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < Dk/2; k_KQ_0 += WARP_SIZE) {
+        const int k_KQ = k_KQ_0 + threadIdx.x;
+        const int elem0 = k_KQ * 2;
+        const int ib = elem0 / QK_TBQ4;
+        const int j0 = elem0 % QK_TBQ4;
+
+        const float norm = __half2float(K_tbq4[ib].norm);
+
+        // Two adjacent elements from one byte (4-bit nibbles)
+        const int byte_idx = j0 / 2;
+        const uint8_t packed = K_tbq4[ib].qs[byte_idx];
+        const float k0 = d_tbq4_centroids_fattn[packed & 0xf] * norm;
+        const float k1 = d_tbq4_centroids_fattn[(packed >> 4) & 0xf] * norm;
+
+#ifdef FP16_AVAILABLE
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 * Q_h2 = (const half2 *) Q_v;
+            const half2 kk = make_half2(__float2half(k0), __float2half(k1));
+            sum += __low2half(kk * Q_h2[k_KQ_0/WARP_SIZE]) + __high2half(kk * Q_h2[k_KQ_0/WARP_SIZE]);
+        } else
+#endif
+        {
+            const float2 * Q_f2 = (const float2 *) Q_v;
+            sum += (T)(k0 * Q_f2[k_KQ_0/WARP_SIZE].x + k1 * Q_f2[k_KQ_0/WARP_SIZE].y);
+        }
+    }
+
+    return sum;
+}
+
 template <typename Tds>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * __restrict__ x, const float scale, int * __restrict__ yq32, void * __restrict__ yds) {
@@ -596,6 +702,49 @@ static __device__ __forceinline__ T dequantize_1_f16(const void * __restrict__ v
     return x[i];
 }
 
+template <typename T>
+static __device__ __forceinline__ T dequantize_1_tbq3_0(const void * __restrict__ vx, const int64_t i) {
+    const block_tbq3_0 * x = (const block_tbq3_0 *) vx;
+    const int64_t ib = i / QK_TBQ3;
+    const int     j  = (int)(i % QK_TBQ3);
+
+    const int bit_ofs = j * 3;
+    const int byte_idx = bit_ofs / 8;
+    const int bit_pos  = bit_ofs % 8;
+    int idx = (x[ib].qs[byte_idx] >> bit_pos);
+    if (bit_pos > 5) idx |= ((int)x[ib].qs[byte_idx + 1]) << (8 - bit_pos);
+    idx &= 0x7;
+
+    const float val = d_tbq3_centroids_fattn[idx] * __half2float(x[ib].norm);
+
+#ifdef FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, half>) {
+        return __float2half(val);
+    }
+#endif
+    return (T)val;
+}
+
+template <typename T>
+static __device__ __forceinline__ T dequantize_1_tbq4_0(const void * __restrict__ vx, const int64_t i) {
+    const block_tbq4_0 * x = (const block_tbq4_0 *) vx;
+    const int64_t ib = i / QK_TBQ4;
+    const int     j  = (int)(i % QK_TBQ4);
+
+    const int byte_idx = j / 2;
+    const uint8_t packed = x[ib].qs[byte_idx];
+    const int idx = (j & 1) ? ((packed >> 4) & 0xf) : (packed & 0xf);
+
+    const float val = d_tbq4_centroids_fattn[idx] * __half2float(x[ib].norm);
+
+#ifdef FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, half>) {
+        return __float2half(val);
+    }
+#endif
+    return (T)val;
+}
+
 template <int Dk>
 constexpr __device__ vec_dot_KQ_f16_t get_vec_dot_KQ_f16(ggml_type type_K) {
     return type_K == GGML_TYPE_Q4_0   ? vec_dot_fattn_vec_KQ_q4_0<half, Dk>   :
@@ -606,6 +755,8 @@ constexpr __device__ vec_dot_KQ_f16_t get_vec_dot_KQ_f16(ggml_type type_K) {
            type_K == GGML_TYPE_Q6_0   ? vec_dot_fattn_vec_KQ_q6_0<half, Dk>   :
            type_K == GGML_TYPE_Q8_0   ? vec_dot_fattn_vec_KQ_q8_0<half, Dk>   :
            type_K == GGML_TYPE_F16    ? vec_dot_fattn_vec_KQ_f16<half, Dk>    :
+           type_K == GGML_TYPE_TBQ3_0 ? vec_dot_fattn_vec_KQ_tbq3_0<half, Dk> :
+           type_K == GGML_TYPE_TBQ4_0 ? vec_dot_fattn_vec_KQ_tbq4_0<half, Dk> :
            nullptr;
 }
 
@@ -619,6 +770,8 @@ constexpr __device__ vec_dot_KQ_f32_t get_vec_dot_KQ_f32(ggml_type type_K) {
            type_K == GGML_TYPE_Q6_0   ? vec_dot_fattn_vec_KQ_q6_0<float, Dk>   :
            type_K == GGML_TYPE_Q8_0   ? vec_dot_fattn_vec_KQ_q8_0<float, Dk>   :
            type_K == GGML_TYPE_F16    ? vec_dot_fattn_vec_KQ_f16<float, Dk>    :
+           type_K == GGML_TYPE_TBQ3_0 ? vec_dot_fattn_vec_KQ_tbq3_0<float, Dk> :
+           type_K == GGML_TYPE_TBQ4_0 ? vec_dot_fattn_vec_KQ_tbq4_0<float, Dk> :
            nullptr;
 }
 
@@ -631,6 +784,8 @@ constexpr __device__ dequantize_1_f16_t get_dequantize_1_f16(ggml_type type_V) {
            type_V == GGML_TYPE_Q8_0   ? dequantize_1_q8_0<half> :
            type_V == GGML_TYPE_IQ4_NL ? dequantize_1_iq4_nl<half> :
            type_V == GGML_TYPE_F16    ? dequantize_1_f16<half> :
+           type_V == GGML_TYPE_TBQ3_0 ? dequantize_1_tbq3_0<half> :
+           type_V == GGML_TYPE_TBQ4_0 ? dequantize_1_tbq4_0<half> :
            nullptr;
 }
 
@@ -643,6 +798,8 @@ constexpr __device__ dequantize_1_f32_t get_dequantize_1_f32(ggml_type type_V) {
            type_V == GGML_TYPE_Q8_0   ? dequantize_1_q8_0<float> :
            type_V == GGML_TYPE_IQ4_NL ? dequantize_1_iq4_nl<float> :
            type_V == GGML_TYPE_F16    ? dequantize_1_f16<float> :
+           type_V == GGML_TYPE_TBQ3_0 ? dequantize_1_tbq3_0<float> :
+           type_V == GGML_TYPE_TBQ4_0 ? dequantize_1_tbq4_0<float> :
            nullptr;
 }
 

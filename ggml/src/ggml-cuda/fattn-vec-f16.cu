@@ -79,6 +79,12 @@ void ggml_cuda_flash_attn_ext_vec_f16(ggml_backend_cuda_context & ctx, ggml_tens
 
     FATTN_VEC_F16_CASE_DKDV(192, 128, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F16_CASE_DKDV(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_Q8_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_Q8_0)
 #else
     FATTN_VEC_F16_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
 
@@ -96,6 +102,12 @@ void ggml_cuda_flash_attn_ext_vec_f16(ggml_backend_cuda_context & ctx, ggml_tens
 
     FATTN_VEC_F16_CASE_DKDV(192, 128, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F16_CASE_DKDV(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_F16)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ3_0, GGML_TYPE_Q8_0)
+    FATTN_VEC_F16_CASE(128, GGML_TYPE_TBQ4_0, GGML_TYPE_Q8_0)
 
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
@@ -124,6 +136,9 @@ bool ggml_cuda_fattn_vec_f16_is_supported([[maybe_unused]] ggml_backend_cuda_con
          K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_F16) &&
         (V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1 || V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 ||
          V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_F16)) return true;
+    if (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0) {
+        return K->ne[0] == 128 && (V->type == K->type || V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0);
+    }
     return (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_IQ4_NL) ||
            (K->type == GGML_TYPE_Q6_0 && V->type == GGML_TYPE_Q5_0)   ||
            (K->type == GGML_TYPE_Q6_0 && V->type == GGML_TYPE_Q6_0)   ||
@@ -145,6 +160,9 @@ bool ggml_cuda_fattn_vec_f16_is_supported([[maybe_unused]] ggml_backend_cuda_con
     }
     if (K->ne[0] == 256) {
         return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0;
+    }
+    if (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0) {
+        return K->ne[0] == 128 && (V->type == K->type || V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0);
     }
     return false;
 #endif

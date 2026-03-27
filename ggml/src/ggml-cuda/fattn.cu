@@ -19,10 +19,140 @@
 #include <cstdint>
 #include <cstring>
 
+#include "tbq-quant.cuh"
+
+// TBQ FWHT rotation constants for pre-rotating Q before flash attention.
+// K/V are stored in SRHT-rotated domain; Q must be rotated to match.
+static __constant__ uint32_t d_tbq_rademacher_fattn[4] = {
+    0xa3b1c6d9u, 0x7e4f2a85u, 0xd1936cf0u, 0x5b8e47a2u
+};
+
 #define FATTN_KQ_STRIDE 256
 
 static inline bool mma_better_than_turing(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > CC_TURING;
+}
+
+// Forward Walsh-Hadamard Transform for TBQ Q pre-rotation.
+// Applies Rademacher sign flips, then 128-point WHT, then normalizes.
+// One thread block per 128-element group, 128 threads per block.
+static __global__ void k_tbq_fwht_forward(
+        const float * __restrict__ src, float * __restrict__ dst,
+        const int64_t n_elements) {
+    const int64_t offset = (int64_t)blockIdx.x * 128;
+    if (offset + threadIdx.x >= n_elements) return;
+
+    __shared__ float buf[128];
+
+    // 1. Load and apply Rademacher sign flips
+    const int word = threadIdx.x / 32;
+    const int bit  = threadIdx.x % 32;
+    const float sign = (d_tbq_rademacher_fattn[word] >> bit) & 1 ? -1.0f : 1.0f;
+    buf[threadIdx.x] = src[offset + threadIdx.x] * sign;
+    __syncthreads();
+
+    // 2. Parallel FWHT butterfly: 7 passes for 128 elements
+    for (int h = 1; h < 128; h *= 2) {
+        if (threadIdx.x < 64) {
+            const int j = (threadIdx.x / h) * (2 * h) + (threadIdx.x % h);
+            const float a = buf[j], b = buf[j + h];
+            buf[j] = a + b;
+            buf[j + h] = a - b;
+        }
+        __syncthreads();
+    }
+
+    // 3. Normalize by 1/sqrt(128) and write output
+    constexpr float inv_sqrt_128 = 0.08838834764831845f;  // 1/sqrt(128)
+    dst[offset + threadIdx.x] = buf[threadIdx.x] * inv_sqrt_128;
+}
+
+// Persistent Q rotation buffer per device
+static float * d_tbq_q_rot_buf[GGML_CUDA_MAX_DEVICES] = {};
+static size_t  d_tbq_q_rot_buf_size[GGML_CUDA_MAX_DEVICES] = {};
+
+// Pre-rotate Q for TBQ flash attention. Returns rotated Q buffer, or nullptr if not TBQ.
+static float * tbq_rotate_q_if_needed(const ggml_tensor * Q, const ggml_tensor * K, cudaStream_t stream) {
+    const bool is_tbq_k = (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0);
+    if (!is_tbq_k || Q->ne[0] % 128 != 0) return nullptr;
+
+    int device;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const size_t q_size = ggml_nelements(Q) * sizeof(float);
+    if (q_size > d_tbq_q_rot_buf_size[device]) {
+        if (d_tbq_q_rot_buf[device]) CUDA_CHECK(cudaFree(d_tbq_q_rot_buf[device]));
+        CUDA_CHECK(cudaMalloc(&d_tbq_q_rot_buf[device], q_size));
+        d_tbq_q_rot_buf_size[device] = q_size;
+    }
+
+    const int64_t n_groups = ggml_nelements(Q) / 128;
+    k_tbq_fwht_forward<<<(int)n_groups, 128, 0, stream>>>(
+        (const float *)Q->data, d_tbq_q_rot_buf[device], ggml_nelements(Q));
+
+    return d_tbq_q_rot_buf[device];
+}
+
+// TBQ3 bulk dequant to f16 for prefill MMA path
+static __global__ void k_tbq3_dequant_f16(
+        const char * __restrict__ src, half * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1,
+        const size_t nb1, const size_t nb2) {
+    const int64_t row  = blockIdx.x;
+    const int64_t head = blockIdx.y;
+    const int j = threadIdx.x;
+    if (j >= ne0) return;
+
+    const char * src_row = src + head * nb2 + row * nb1;
+    const int blk_idx  = j / QK_TBQ3;
+    const int j_in_blk = j % QK_TBQ3;
+    const block_tbq3_0 * blk = (const block_tbq3_0 *)src_row + blk_idx;
+
+    const float norm = __half2float(blk->norm);
+    // Unpack 3-bit index
+    const int bit_ofs = j_in_blk * 3;
+    const int byte_idx = bit_ofs / 8;
+    const int bit_pos  = bit_ofs % 8;
+    int idx = (blk->qs[byte_idx] >> bit_pos);
+    if (bit_pos > 5) idx |= ((int)blk->qs[byte_idx + 1]) << (8 - bit_pos);
+    idx &= 0x7;
+
+    // Centroid lookup (hardcoded — same values as d_tbq3_centroids_fattn)
+    const float centroids[8] = {
+        -2.1519478649f, -1.3439114671f, -0.7560068854f, -0.2450947664f,
+         0.2450947664f,  0.7560068854f,  1.3439114671f,  2.1519478649f
+    };
+    const float val = centroids[idx] * norm;
+    dst[head * (ne1 * ne0) + row * ne0 + j] = __float2half(val);
+}
+
+// TBQ4 bulk dequant to f16 for prefill MMA path
+static __global__ void k_tbq4_dequant_f16(
+        const char * __restrict__ src, half * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1,
+        const size_t nb1, const size_t nb2) {
+    const int64_t row  = blockIdx.x;
+    const int64_t head = blockIdx.y;
+    const int j = threadIdx.x;
+    if (j >= ne0) return;
+
+    const char * src_row = src + head * nb2 + row * nb1;
+    const int blk_idx  = j / QK_TBQ4;
+    const int j_in_blk = j % QK_TBQ4;
+    const block_tbq4_0 * blk = (const block_tbq4_0 *)src_row + blk_idx;
+
+    const float norm = __half2float(blk->norm);
+    const int byte_idx = j_in_blk / 2;
+    const uint8_t packed = blk->qs[byte_idx];
+    const int idx = (j_in_blk & 1) ? ((packed >> 4) & 0xf) : (packed & 0xf);
+
+    const float centroids[16] = {
+        -2.7643471169f, -2.1048021157f, -1.6544546703f, -1.2904430627f,
+        -0.9718584055f, -0.6794737713f, -0.4023510241f, -0.1332771696f,
+         0.1332771696f,  0.4023510241f,  0.6794737713f,  0.9718584055f,
+         1.2904430627f,  1.6544546703f,  2.1048021157f,  2.7643471169f
+    };
+    const float val = centroids[idx] * norm;
+    dst[head * (ne1 * ne0) + row * ne0 + j] = __float2half(val);
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -53,6 +183,94 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             local_dst.op_params[4] = 0;
             dst = &local_dst;
         }
+    }
+
+    // TBQ (TurboQuant): K/V in SRHT-rotated domain
+    const bool tbq_kv = K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0 ||
+                        V->type == GGML_TYPE_TBQ3_0 || V->type == GGML_TYPE_TBQ4_0;
+    if (tbq_kv) {
+        cudaStream_t stream = ctx.stream();
+
+        // Pre-rotate Q to match K/V rotated domain
+        float * q_rotated = tbq_rotate_q_if_needed(Q, K, stream);
+        ggml_tensor Q_rot;
+        ggml_tensor * orig_q = nullptr;
+        if (q_rotated) {
+            Q_rot = *Q;
+            Q_rot.data = q_rotated;
+            orig_q = dst->src[0];
+            dst->src[0] = &Q_rot;
+        }
+
+        if (Q->ne[1] > 1 && fp16_mma_available(cc)) {
+            // Prefill path: dequant TBQ K/V to f16 temp buffers, use MMA kernel
+            half * k_fp16 = nullptr;
+            half * v_fp16 = nullptr;
+            ggml_tensor K_f16, V_f16;
+            ggml_tensor * orig_k = dst->src[1];
+            ggml_tensor * orig_v = dst->src[2];
+
+            if (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0) {
+                const size_t k_size = K->ne[0] * K->ne[1] * K->ne[2] * sizeof(half);
+                CUDA_CHECK(cudaMallocAsync(&k_fp16, k_size, stream));
+                dim3 grid_k(K->ne[1], K->ne[2]);
+                if (K->type == GGML_TYPE_TBQ3_0) {
+                    k_tbq3_dequant_f16<<<grid_k, K->ne[0], 0, stream>>>(
+                        (const char *)K->data, k_fp16, K->ne[0], K->ne[1], K->nb[1], K->nb[2]);
+                } else {
+                    k_tbq4_dequant_f16<<<grid_k, K->ne[0], 0, stream>>>(
+                        (const char *)K->data, k_fp16, K->ne[0], K->ne[1], K->nb[1], K->nb[2]);
+                }
+                K_f16 = *K;
+                K_f16.type = GGML_TYPE_F16;
+                K_f16.data = k_fp16;
+                K_f16.nb[0] = sizeof(half);
+                K_f16.nb[1] = K->ne[0] * sizeof(half);
+                K_f16.nb[2] = K->ne[0] * K->ne[1] * sizeof(half);
+                K_f16.nb[3] = K->ne[0] * K->ne[1] * K->ne[2] * sizeof(half);
+                dst->src[1] = &K_f16;
+            }
+
+            if (V->type == GGML_TYPE_TBQ3_0 || V->type == GGML_TYPE_TBQ4_0) {
+                const size_t v_size = V->ne[0] * V->ne[1] * V->ne[2] * sizeof(half);
+                CUDA_CHECK(cudaMallocAsync(&v_fp16, v_size, stream));
+                dim3 grid_v(V->ne[1], V->ne[2]);
+                if (V->type == GGML_TYPE_TBQ3_0) {
+                    k_tbq3_dequant_f16<<<grid_v, V->ne[0], 0, stream>>>(
+                        (const char *)V->data, v_fp16, V->ne[0], V->ne[1], V->nb[1], V->nb[2]);
+                } else {
+                    k_tbq4_dequant_f16<<<grid_v, V->ne[0], 0, stream>>>(
+                        (const char *)V->data, v_fp16, V->ne[0], V->ne[1], V->nb[1], V->nb[2]);
+                }
+                V_f16 = *V;
+                V_f16.type = GGML_TYPE_F16;
+                V_f16.data = v_fp16;
+                V_f16.nb[0] = sizeof(half);
+                V_f16.nb[1] = V->ne[0] * sizeof(half);
+                V_f16.nb[2] = V->ne[0] * V->ne[1] * sizeof(half);
+                V_f16.nb[3] = V->ne[0] * V->ne[1] * V->ne[2] * sizeof(half);
+                dst->src[2] = &V_f16;
+            }
+
+            // Dispatch to existing MMA kernel with f16 K/V
+            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+
+            dst->src[1] = orig_k;
+            dst->src[2] = orig_v;
+            if (k_fp16) CUDA_CHECK(cudaFreeAsync(k_fp16, stream));
+            if (v_fp16) CUDA_CHECK(cudaFreeAsync(v_fp16, stream));
+        } else {
+            // Decode path: use vec-f16 kernel with native TBQ dequant
+            if (precision == GGML_PREC_DEFAULT && fast_fp16_available(cc)) {
+                ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
+            }
+        }
+
+        // Restore original Q pointer
+        if (orig_q) dst->src[0] = orig_q;
+        return;
     }
 
     // On AMD the tile kernels perform poorly, use the vec kernel instead:
@@ -238,6 +456,13 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
+
+    // TBQ types: supported for head_size 128, vec-f16 decode + MMA prefill paths
+    if (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0 ||
+        V->type == GGML_TYPE_TBQ3_0 || V->type == GGML_TYPE_TBQ4_0) {
+        return Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128;
+    }
+
     if (cc >= CC_OFFSET_AMD) {
         return precision == GGML_PREC_DEFAULT ? ggml_cuda_fattn_vec_f16_is_supported(ctx, dst)
                                               : ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
