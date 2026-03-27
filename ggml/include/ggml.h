@@ -485,6 +485,8 @@ extern "C" {
         GGML_TYPE_Q8_K_R16  = 397,
         GGML_TYPE_Q8_KV_R8  = 398,
         GGML_TYPE_Q8_K_R8   = 399,
+        GGML_TYPE_TBQ3_0  = 400,
+        GGML_TYPE_TBQ4_0  = 401,
         GGML_TYPE_COUNT,
     };
 

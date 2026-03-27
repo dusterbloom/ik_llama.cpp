@@ -408,6 +408,12 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     if (s == "q8_KV") {
         return GGML_TYPE_Q8_KV;
     }
+    if (s == "tbq3" || s == "tbq3_0") {
+        return GGML_TYPE_TBQ3_0;
+    }
+    if (s == "tbq4" || s == "tbq4_0") {
+        return GGML_TYPE_TBQ4_0;
+    }
 
     return GGML_TYPE_COUNT;
 }

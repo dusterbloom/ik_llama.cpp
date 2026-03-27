@@ -415,6 +415,23 @@ typedef struct {
 } block_q8_K128;
 static_assert(sizeof(block_q8_K128) == sizeof(float) + 4*sizeof(int16_t) + 128, "wrong q8_K128 block size/padding");
 
+// TurboQuant block structures
+// SRHT (random rotation) + Lloyd-Max codebook quantization
+// Block size 128 to match common head dimensions (LLaMA, Qwen, Mistral)
+#define QK_TBQ3 128
+typedef struct {
+    uint8_t  qs[48];    // 3-bit packed codebook indices (128 * 3 / 8 = 48)
+    ggml_half norm;     // L2 norm of the original block
+} block_tbq3_0;
+static_assert(sizeof(block_tbq3_0) == 50, "wrong tbq3_0 block size/padding");
+
+#define QK_TBQ4 128
+typedef struct {
+    uint8_t  qs[64];    // 4-bit packed codebook indices (128 * 4 / 8 = 64)
+    ggml_half norm;     // L2 norm of the original block
+} block_tbq4_0;
+static_assert(sizeof(block_tbq4_0) == 66, "wrong tbq4_0 block size/padding");
+
 typedef struct {
     ggml_half d[8];         // delta
     int8_t    qs[8*QK_K];   // quants, stored as unsigned ints
