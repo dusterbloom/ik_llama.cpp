@@ -2427,6 +2427,25 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Fused flash attention with KV cache copy.
+    // Combines quantization copy of current-token K/V into the flash attention op.
+    // k_cur and v_cur are the unquantized (f32) current-token K and V tensors.
+    // kv_head is the position in the KV cache to write k_cur/v_cur into.
+    // k_cache and v_cache (src[1], src[2]) are the full quantized cache views.
+    // Backend detection: src[5] != NULL distinguishes fused from regular flash attn.
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_fused_cpy(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k_cache,
+            struct ggml_tensor  * v_cache,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * k_cur,
+            struct ggml_tensor  * v_cur,
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap,
+            int32_t               kv_head);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

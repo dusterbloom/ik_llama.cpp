@@ -1508,7 +1508,10 @@ static ggml_tensor * llm_build_kqv(
                     float     kq_scale,
          const llm_build_cb & cb,
                     int       il,
-                ggml_tensor * sinks = nullptr, int n_swa = 0) {
+                ggml_tensor * sinks = nullptr, int n_swa = 0,
+                ggml_tensor * k_cur_fused = nullptr,
+                ggml_tensor * v_cur_fused = nullptr,
+                    int32_t   kv_head_fused = -1) {
     const llama_model   & model   = lctx.model;
     const llama_hparams & hparams = lctx.model.hparams;
     const llama_cparams & cparams = lctx.cparams;
@@ -1565,12 +1568,32 @@ static ggml_tensor * llm_build_kqv(
                     0);
         cb(v, "v", il);
 
-        cur = ggml_flash_attn_ext(ctx, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
-                hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        cb(cur, "fa", il);
-        ggml_flash_attn_ext_add_sinks(cur, sinks);
-        if (n_swa > 0) {
-            ((int32_t *)cur->op_params)[4] = n_swa;
+        // Use fused CPY+FA when k_cur/v_cur are available (generation, n_tokens <= 4).
+        // The fused op writes k_cur/v_cur into the cache slots at kv_head_fused and
+        // runs flash attention in a single GPU dispatch.  The standalone CPY ops from
+        // llm_build_kv_store are still present in the graph (double-write, same data)
+        // which is correct and safe; they will be removed in a future optimisation.
+        const bool use_fused = k_cur_fused != nullptr && v_cur_fused != nullptr
+                             && kv_head_fused >= 0 && n_tokens <= 4;
+
+        if (use_fused) {
+            cur = ggml_flash_attn_ext_fused_cpy(ctx, q, k, v, kq_mask,
+                    k_cur_fused, v_cur_fused,
+                    kq_scale, hparams.f_max_alibi_bias,
+                    hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f,
+                    kv_head_fused);
+            cb(cur, "fa_fused", il);
+            // sinks and SWA are not supported on the fused path for now
+            GGML_ASSERT(sinks == nullptr && "fused CPY+FA does not support sinks");
+            GGML_ASSERT(n_swa == 0     && "fused CPY+FA does not support SWA");
+        } else {
+            cur = ggml_flash_attn_ext(ctx, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                    hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cb(cur, "fa", il);
+            ggml_flash_attn_ext_add_sinks(cur, sinks);
+            if (n_swa > 0) {
+                ((int32_t *)cur->op_params)[4] = n_swa;
+            }
         }
 
         // Some models produced NaNs/gibberish when FA is computed with f16 precision on CUDA
@@ -1755,8 +1778,27 @@ ggml_tensor * llm_build_context::llm_build_kv(
 
     struct ggml_tensor * cur;
 
-    cur  = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b,
-            q_cur, kq_mask, n_tokens, n_kv, kq_scale, cb, il, sinks, n_swa);
+    // Fuse the KV cache write into the FA op for small-batch generation on quantized caches.
+    // Conditions: flash_attn enabled, n_tokens <= 4 (generation), and the KV cache is
+    // quantized (not f16/f32) so the copy is doing real quantisation work.
+    // When the conditions are not met we fall back to the regular (unfused) path.
+    // NOTE: sinks/SWA disable fusion because the fused FA kernel does not support them yet.
+    const bool can_fuse_cpy = cparams.flash_attn
+                           && n_tokens <= 4
+                           && kv.k_l[il]->type != GGML_TYPE_F16
+                           && kv.k_l[il]->type != GGML_TYPE_F32
+                           && sinks == nullptr
+                           && n_swa == 0;
+
+    if (can_fuse_cpy) {
+        cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b,
+                q_cur, kq_mask, n_tokens, n_kv, kq_scale, cb, il,
+                /*sinks=*/nullptr, /*n_swa=*/0,
+                /*k_cur_fused=*/k_cur, /*v_cur_fused=*/v_cur, /*kv_head_fused=*/kv_head);
+    } else {
+        cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b,
+                q_cur, kq_mask, n_tokens, n_kv, kq_scale, cb, il, sinks, n_swa);
+    }
     cb(cur, "kqv_out", il);
 
     return cur;

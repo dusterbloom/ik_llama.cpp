@@ -3860,7 +3860,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_delta_net(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
-            ggml_cuda_flash_attn_ext(ctx, dst);
+            // src[5] != nullptr signals the fused CPY+FA path created by
+            // ggml_flash_attn_ext_fused_cpy().  The fused variant copies
+            // k_cur/v_cur into the KV cache before running flash attention,
+            // all on the same CUDA stream.
+            if (dst->src[5] != nullptr) {
+                ggml_cuda_flash_attn_ext_fused(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext(ctx, dst);
+            }
             break;
         default:
             return false;

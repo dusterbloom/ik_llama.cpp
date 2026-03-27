@@ -10199,6 +10199,77 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+// ggml_flash_attn_ext_fused_cpy
+
+struct ggml_tensor * ggml_flash_attn_ext_fused_cpy(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k_cache,
+        struct ggml_tensor  * v_cache,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * k_cur,
+        struct ggml_tensor  * v_cur,
+        float                 scale,
+        float                 max_bias,
+        float                 logit_softcap,
+        int32_t               kv_head) {
+    GGML_ASSERT(ggml_can_mul_mat(k_cache, q));
+    // TODO: check if vT can be multiplied by (k*qT)
+
+    if (mask) {
+        GGML_ASSERT(ggml_is_contiguous(mask));
+        GGML_ASSERT(mask->ne[2] == 1);
+        GGML_ASSERT(mask->ne[3] == 1);
+        GGML_ASSERT(mask->ne[1] >= GGML_PAD(q->ne[1], GGML_KQ_MASK_PAD) &&
+                "the Flash-Attention kernel requires the mask to be padded to GGML_KQ_MASK_PAD and at least n_queries big");
+    }
+
+    if (max_bias > 0.0f) {
+        GGML_ASSERT(mask);
+    }
+
+    GGML_ASSERT(k_cur != NULL);
+    GGML_ASSERT(v_cur != NULL);
+    GGML_ASSERT(k_cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(v_cur->type == GGML_TYPE_F32);
+
+    bool is_node = false;
+
+    if (q->grad || k_cache->grad || v_cache->grad) {
+        is_node = true;
+    }
+
+    // result shape is identical to regular flash_attn_ext:
+    // { v_cache->ne[0], q->ne[2], q->ne[1], q->ne[3] }
+    int64_t ne[4] = { v_cache->ne[0], q->ne[2], q->ne[1], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    // op_params[0..2]: scale, max_bias, logit_softcap  (floats via memcpy)
+    float params[] = { scale, max_bias, logit_softcap };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    // op_params[3]: precision (default 0 = GGML_PREC_DEFAULT)
+    ggml_set_op_params_i32(result, 3, 0);
+
+    // op_params[4]: sliding window attention flag (default 0)
+    ggml_set_op_params_i32(result, 4, 0);
+
+    // op_params[5]: kv_head — position in the KV cache to write k_cur/v_cur
+    ggml_set_op_params_i32(result, 5, kv_head);
+
+    result->op   = GGML_OP_FLASH_ATTN_EXT;
+    result->grad = is_node ? ggml_dup_tensor(ctx, result) : NULL;
+    result->src[0] = q;
+    result->src[1] = k_cache;
+    result->src[2] = v_cache;
+    result->src[3] = mask;
+    // src[4] reserved for sinks (set via ggml_flash_attn_ext_add_sinks)
+    result->src[5] = k_cur;
+    result->src[6] = v_cur;
+
+    return result;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(
@@ -21618,10 +21689,97 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         struct ggml_tensor * dst) {
 
     const struct ggml_tensor * q     = dst->src[0];
-    const struct ggml_tensor * k     = dst->src[1];
-    const struct ggml_tensor * v     = dst->src[2];
+          struct ggml_tensor * k     = dst->src[1];
+          struct ggml_tensor * v     = dst->src[2];
     const struct ggml_tensor * mask  = dst->src[3];
     const struct ggml_tensor * sinks = dst->src[4];
+    const struct ggml_tensor * k_cur = dst->src[5];
+    const struct ggml_tensor * v_cur = dst->src[6];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // CPU fallback for fused CPY+FA: if k_cur/v_cur are provided, thread 0
+    // quantizes them into the KV cache at kv_head before the FA computation.
+    if (k_cur != NULL) {
+        GGML_ASSERT(v_cur != NULL);
+        GGML_ASSERT(k_cur->type == GGML_TYPE_F32);
+        GGML_ASSERT(v_cur->type == GGML_TYPE_F32);
+
+        const int32_t kv_head = dst->op_params[5];
+
+        // k_cur shape: [head_dim, n_kv_heads, n_tokens, 1]
+        // k      shape: [head_dim, n_kv,       n_heads,  1]
+        // We write n_tokens rows starting at row kv_head along dim1.
+        //
+        // Each row in k_cur corresponds to one (token, head) pair.
+        // Row stride in k is nbk1 (set after TENSOR_LOCALS below, so use nb[1]).
+        const int64_t n_embd_k   = k_cur->ne[0]; // head_dim
+        const int64_t n_kv_heads = k_cur->ne[1]; // number of KV heads
+        const int64_t n_tokens   = k_cur->ne[2]; // tokens being inserted
+
+        if (ith == 0) {
+            // Quantize k_cur into k at kv_head
+            if (k->type == GGML_TYPE_F32) {
+                for (int64_t ih = 0; ih < n_kv_heads; ++ih) {
+                    for (int64_t it = 0; it < n_tokens; ++it) {
+                        const float * src_row = (const float *)
+                            ((const char *) k_cur->data + it*k_cur->nb[1] + ih*k_cur->nb[2]);
+                        float * dst_row = (float *)
+                            ((char *) k->data + (kv_head + it)*k->nb[1] + ih*k->nb[2]);
+                        memcpy(dst_row, src_row, n_embd_k * sizeof(float));
+                    }
+                }
+            } else {
+                GGML_ASSERT(type_traits[k->type].from_float &&
+                        "fused CPY: unsupported K cache quantization type");
+                GGML_ASSERT(n_embd_k % ggml_blck_size(k->type) == 0);
+                ggml_from_float_t const quantize_k = type_traits[k->type].from_float;
+                for (int64_t ih = 0; ih < n_kv_heads; ++ih) {
+                    for (int64_t it = 0; it < n_tokens; ++it) {
+                        const float * src_row = (const float *)
+                            ((const char *) k_cur->data + it*k_cur->nb[1] + ih*k_cur->nb[2]);
+                        char * dst_row = (char *) k->data +
+                            (kv_head + it)*k->nb[1] + ih*k->nb[2];
+                        quantize_k(src_row, dst_row, n_embd_k);
+                    }
+                }
+            }
+
+            // Quantize v_cur into v at kv_head
+            const int64_t n_embd_v   = v_cur->ne[0];
+            const int64_t n_vv_heads = v_cur->ne[1];
+            const int64_t n_vtokens  = v_cur->ne[2];
+
+            if (v->type == GGML_TYPE_F32) {
+                for (int64_t ih = 0; ih < n_vv_heads; ++ih) {
+                    for (int64_t it = 0; it < n_vtokens; ++it) {
+                        const float * src_row = (const float *)
+                            ((const char *) v_cur->data + it*v_cur->nb[1] + ih*v_cur->nb[2]);
+                        float * dst_row = (float *)
+                            ((char *) v->data + (kv_head + it)*v->nb[1] + ih*v->nb[2]);
+                        memcpy(dst_row, src_row, n_embd_v * sizeof(float));
+                    }
+                }
+            } else {
+                GGML_ASSERT(type_traits[v->type].from_float &&
+                        "fused CPY: unsupported V cache quantization type");
+                GGML_ASSERT(n_embd_v % ggml_blck_size(v->type) == 0);
+                ggml_from_float_t const quantize_v = type_traits[v->type].from_float;
+                for (int64_t ih = 0; ih < n_vv_heads; ++ih) {
+                    for (int64_t it = 0; it < n_vtokens; ++it) {
+                        const float * src_row = (const float *)
+                            ((const char *) v_cur->data + it*v_cur->nb[1] + ih*v_cur->nb[2]);
+                        char * dst_row = (char *) v->data +
+                            (kv_head + it)*v->nb[1] + ih*v->nb[2];
+                        quantize_v(src_row, dst_row, n_embd_v);
+                    }
+                }
+            }
+        }
+        // All threads must wait for thread 0 to finish the CPY before FA reads k/v
+        ggml_barrier(params->shared);
+    }
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -21631,9 +21789,6 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
-
-    const int ith = params->ith;
-    const int nth = params->nth;
 
     const int64_t Dk = nek0;
     const int64_t Dv = nev0;
