@@ -37,18 +37,28 @@ static inline bool mma_better_than_turing(const int cc) {
 // Applies Rademacher sign flips, then 128-point WHT, then normalizes.
 // One thread block per 128-element group, 128 threads per block.
 static __global__ void k_tbq_fwht_forward(
-        const float * __restrict__ src, float * __restrict__ dst,
-        const int64_t n_elements) {
-    const int64_t offset = (int64_t)blockIdx.x * 128;
-    if (offset + threadIdx.x >= n_elements) return;
+        const char * __restrict__ src, float * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const int64_t nb0, const int64_t nb1, const int64_t nb2) {
+    // Each block handles one 128-element group (one head, one token)
+    const int64_t group_idx = blockIdx.x;
+    const int64_t total_groups = ne1 * ne2;  // n_tokens * n_heads
+    if (group_idx >= total_groups) return;
+
+    // Decompose group index into (token, head)
+    const int64_t token_idx = group_idx % ne1;
+    const int64_t head_idx  = group_idx / ne1;
+
+    // Source offset using strides (in bytes)
+    const int64_t src_offset = token_idx * nb1 + head_idx * nb2 + threadIdx.x * nb0;
 
     __shared__ float buf[128];
 
-    // 1. Load and apply Rademacher sign flips
+    // 1. Load with Rademacher sign flips (using strides)
     const int word = threadIdx.x / 32;
     const int bit  = threadIdx.x % 32;
     const float sign = (d_tbq_rademacher_fattn[word] >> bit) & 1 ? -1.0f : 1.0f;
-    buf[threadIdx.x] = src[offset + threadIdx.x] * sign;
+    buf[threadIdx.x] = *((const float *)(src + src_offset)) * sign;
     __syncthreads();
 
     // 2. Parallel FWHT butterfly: 7 passes for 128 elements
@@ -62,9 +72,11 @@ static __global__ void k_tbq_fwht_forward(
         __syncthreads();
     }
 
-    // 3. Normalize by 1/sqrt(128) and write output
+    // 3. Normalize by 1/sqrt(128): combined with stored_norm=norm/recon_norm (where recon_norm≈√128),
+    //    this gives Q_rot·K_fa = (1/√128)·(norm/√128)·128·q·k/norm = q·k
     constexpr float inv_sqrt_128 = 0.08838834764831845f;  // 1/sqrt(128)
-    dst[offset + threadIdx.x] = buf[threadIdx.x] * inv_sqrt_128;
+    const int64_t dst_offset = group_idx * 128 + threadIdx.x;
+    dst[dst_offset] = buf[threadIdx.x] * inv_sqrt_128;
 }
 
 // Persistent Q rotation buffer per device
@@ -78,36 +90,41 @@ static float * tbq_rotate_q_if_needed(const ggml_tensor * Q, const ggml_tensor *
 
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
-    const size_t q_size = ggml_nelements(Q) * sizeof(float);
+    const size_t q_size = Q->ne[0] * Q->ne[1] * Q->ne[2] * sizeof(float);
     if (q_size > d_tbq_q_rot_buf_size[device]) {
         if (d_tbq_q_rot_buf[device]) CUDA_CHECK(cudaFree(d_tbq_q_rot_buf[device]));
         CUDA_CHECK(cudaMalloc(&d_tbq_q_rot_buf[device], q_size));
         d_tbq_q_rot_buf_size[device] = q_size;
     }
 
-    const int64_t n_groups = ggml_nelements(Q) / 128;
+    const int64_t n_groups = Q->ne[1] * Q->ne[2];  // n_tokens * n_heads
     k_tbq_fwht_forward<<<(int)n_groups, 128, 0, stream>>>(
-        (const float *)Q->data, d_tbq_q_rot_buf[device], ggml_nelements(Q));
+        (const char *)Q->data, d_tbq_q_rot_buf[device],
+        Q->ne[0], Q->ne[1], Q->ne[2],
+        Q->nb[0], Q->nb[1], Q->nb[2]);
 
     return d_tbq_q_rot_buf[device];
 }
 
-// TBQ3 bulk dequant to f16 for prefill MMA path
+// TBQ3 bulk dequant to f16 for prefill MMA path.
+// Applies full inverse SRHT so output is in original (unrotated) domain.
+// Inverse SRHT: WHT butterfly + 1/sqrt(128) normalization + Rademacher sign flips.
 static __global__ void k_tbq3_dequant_f16(
         const char * __restrict__ src, half * __restrict__ dst,
         const int64_t ne0, const int64_t ne1,
         const size_t nb1, const size_t nb2) {
     const int64_t row  = blockIdx.x;
     const int64_t head = blockIdx.y;
-    const int j = threadIdx.x;
-    if (j >= ne0) return;
+    const int tid = threadIdx.x;
+    if (tid >= ne0) return;
 
     const char * src_row = src + head * nb2 + row * nb1;
-    const int blk_idx  = j / QK_TBQ3;
-    const int j_in_blk = j % QK_TBQ3;
+    const int blk_idx  = tid / QK_TBQ3;
+    const int j_in_blk = tid % QK_TBQ3;
     const block_tbq3_0 * blk = (const block_tbq3_0 *)src_row + blk_idx;
 
     const float norm = __half2float(blk->norm);
+
     // Unpack 3-bit index
     const int bit_ofs = j_in_blk * 3;
     const int byte_idx = bit_ofs / 8;
@@ -121,38 +138,119 @@ static __global__ void k_tbq3_dequant_f16(
         -2.1519478649f, -1.3439114671f, -0.7560068854f, -0.2450947664f,
          0.2450947664f,  0.7560068854f,  1.3439114671f,  2.1519478649f
     };
-    const float val = centroids[idx] * norm;
-    dst[head * (ne1 * ne0) + row * ne0 + j] = __float2half(val);
+
+    // Use shared memory for inverse Hadamard within each 128-element block.
+    // smem is sized for up to 256 elements (handles head_dim==128 or 256).
+    __shared__ float smem[256];
+    const int smem_offset = blk_idx * QK_TBQ3;
+    smem[smem_offset + j_in_blk] = centroids[idx];
+    __syncthreads();
+
+    // Inverse WHT using proven 128-thread pattern (same as hadamard_128_inplace)
+    {
+        int partner = j_in_blk ^ 1;
+        float a = smem[smem_offset + j_in_blk], b = smem[smem_offset + partner];
+        __syncthreads();
+        if (j_in_blk < partner) {
+            smem[smem_offset + j_in_blk] = a + b;
+            smem[smem_offset + partner]   = a - b;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int step = 2; step < 128; step <<= 1) {
+        int partner = j_in_blk ^ step;
+        float a = smem[smem_offset + j_in_blk], b = smem[smem_offset + partner];
+        __syncthreads();
+        if (j_in_blk < partner) {
+            smem[smem_offset + j_in_blk] = a + b;
+            smem[smem_offset + partner]   = a - b;
+        }
+        __syncthreads();
+    }
+    smem[smem_offset + j_in_blk] *= 0.08838834764831845f;
+    __syncthreads();
+
+    // Inverse Rademacher sign flips (D is its own inverse since D^2 = I)
+    const int word = j_in_blk / 32;
+    const int bit  = j_in_blk % 32;
+    const float sign = (d_tbq_rademacher_fattn[word] >> bit) & 1 ? -1.0f : 1.0f;
+
+    const float val = smem[smem_offset + j_in_blk] * sign * norm;
+    dst[row * (ne0 * gridDim.y) + head * ne0 + tid] = __float2half(val);
 }
 
-// TBQ4 bulk dequant to f16 for prefill MMA path
+// TBQ4 bulk dequant to f16 for prefill MMA path.
+// Applies full inverse SRHT so output is in original (unrotated) domain.
+// Inverse SRHT: WHT butterfly + 1/sqrt(128) normalization + Rademacher sign flips.
 static __global__ void k_tbq4_dequant_f16(
         const char * __restrict__ src, half * __restrict__ dst,
         const int64_t ne0, const int64_t ne1,
         const size_t nb1, const size_t nb2) {
     const int64_t row  = blockIdx.x;
     const int64_t head = blockIdx.y;
-    const int j = threadIdx.x;
-    if (j >= ne0) return;
+    const int tid = threadIdx.x;
+    if (tid >= ne0) return;
 
     const char * src_row = src + head * nb2 + row * nb1;
-    const int blk_idx  = j / QK_TBQ4;
-    const int j_in_blk = j % QK_TBQ4;
+    const int blk_idx  = tid / QK_TBQ4;
+    const int j_in_blk = tid % QK_TBQ4;
     const block_tbq4_0 * blk = (const block_tbq4_0 *)src_row + blk_idx;
 
     const float norm = __half2float(blk->norm);
+
+    // Unpack 4-bit nibble
     const int byte_idx = j_in_blk / 2;
     const uint8_t packed = blk->qs[byte_idx];
     const int idx = (j_in_blk & 1) ? ((packed >> 4) & 0xf) : (packed & 0xf);
 
+    // Centroid lookup
     const float centroids[16] = {
         -2.7643471169f, -2.1048021157f, -1.6544546703f, -1.2904430627f,
         -0.9718584055f, -0.6794737713f, -0.4023510241f, -0.1332771696f,
          0.1332771696f,  0.4023510241f,  0.6794737713f,  0.9718584055f,
          1.2904430627f,  1.6544546703f,  2.1048021157f,  2.7643471169f
     };
-    const float val = centroids[idx] * norm;
-    dst[head * (ne1 * ne0) + row * ne0 + j] = __float2half(val);
+
+    // Use shared memory for inverse Hadamard within each 128-element block.
+    // smem is sized for up to 256 elements (handles head_dim==128 or 256).
+    __shared__ float smem[256];
+    const int smem_offset = blk_idx * QK_TBQ4;
+    smem[smem_offset + j_in_blk] = centroids[idx];
+    __syncthreads();
+
+    // Inverse WHT using proven 128-thread pattern (same as hadamard_128_inplace)
+    {
+        int partner = j_in_blk ^ 1;
+        float a = smem[smem_offset + j_in_blk], b = smem[smem_offset + partner];
+        __syncthreads();
+        if (j_in_blk < partner) {
+            smem[smem_offset + j_in_blk] = a + b;
+            smem[smem_offset + partner]   = a - b;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int step = 2; step < 128; step <<= 1) {
+        int partner = j_in_blk ^ step;
+        float a = smem[smem_offset + j_in_blk], b = smem[smem_offset + partner];
+        __syncthreads();
+        if (j_in_blk < partner) {
+            smem[smem_offset + j_in_blk] = a + b;
+            smem[smem_offset + partner]   = a - b;
+        }
+        __syncthreads();
+    }
+    smem[smem_offset + j_in_blk] *= 0.08838834764831845f;
+    __syncthreads();
+
+    // Inverse Rademacher sign flips (D is its own inverse since D^2 = I)
+    const int word = j_in_blk / 32;
+    const int bit  = j_in_blk % 32;
+    const float sign = (d_tbq_rademacher_fattn[word] >> bit) & 1 ? -1.0f : 1.0f;
+
+    const float val = smem[smem_offset + j_in_blk] * sign * norm;
+    dst[row * (ne0 * gridDim.y) + head * ne0 + tid] = __float2half(val);
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -191,19 +289,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (tbq_kv) {
         cudaStream_t stream = ctx.stream();
 
-        // Pre-rotate Q to match K/V rotated domain
-        float * q_rotated = tbq_rotate_q_if_needed(Q, K, stream);
-        ggml_tensor Q_rot;
-        ggml_tensor * orig_q = nullptr;
-        if (q_rotated) {
-            Q_rot = *Q;
-            Q_rot.data = q_rotated;
-            orig_q = dst->src[0];
-            dst->src[0] = &Q_rot;
-        }
-
-        if (Q->ne[1] > 1 && fp16_mma_available(cc)) {
-            // Prefill path: dequant TBQ K/V to f16 temp buffers, use MMA kernel
+        {
+            // Dequant TBQ K/V to original domain f16 (full inverse SRHT),
+            // then run standard MMA kernel with unrotated Q.
             half * k_fp16 = nullptr;
             half * v_fp16 = nullptr;
             ggml_tensor K_f16, V_f16;
@@ -225,8 +313,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 K_f16.type = GGML_TYPE_F16;
                 K_f16.data = k_fp16;
                 K_f16.nb[0] = sizeof(half);
-                K_f16.nb[1] = K->ne[0] * sizeof(half);
-                K_f16.nb[2] = K->ne[0] * K->ne[1] * sizeof(half);
+                K_f16.nb[1] = K->ne[0] * K->ne[2] * sizeof(half);  // token stride = head_dim * n_heads
+                K_f16.nb[2] = K->ne[0] * sizeof(half);              // head stride = head_dim
                 K_f16.nb[3] = K->ne[0] * K->ne[1] * K->ne[2] * sizeof(half);
                 dst->src[1] = &K_f16;
             }
@@ -246,30 +334,21 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 V_f16.type = GGML_TYPE_F16;
                 V_f16.data = v_fp16;
                 V_f16.nb[0] = sizeof(half);
-                V_f16.nb[1] = V->ne[0] * sizeof(half);
-                V_f16.nb[2] = V->ne[0] * V->ne[1] * sizeof(half);
+                V_f16.nb[1] = V->ne[0] * V->ne[2] * sizeof(half);  // token stride = head_dim * n_heads
+                V_f16.nb[2] = V->ne[0] * sizeof(half);              // head stride = head_dim
                 V_f16.nb[3] = V->ne[0] * V->ne[1] * V->ne[2] * sizeof(half);
                 dst->src[2] = &V_f16;
             }
 
-            // Dispatch to existing MMA kernel with f16 K/V
+            // K/V are now in original domain — use unrotated Q directly
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
 
             dst->src[1] = orig_k;
             dst->src[2] = orig_v;
             if (k_fp16) CUDA_CHECK(cudaFreeAsync(k_fp16, stream));
             if (v_fp16) CUDA_CHECK(cudaFreeAsync(v_fp16, stream));
-        } else {
-            // Decode path: use vec-f16 kernel with native TBQ dequant
-            if (precision == GGML_PREC_DEFAULT && fast_fp16_available(cc)) {
-                ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
-            } else {
-                ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
-            }
         }
 
-        // Restore original Q pointer
-        if (orig_q) dst->src[0] = orig_q;
         return;
     }
 
