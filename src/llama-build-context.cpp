@@ -1604,6 +1604,17 @@ static ggml_tensor * llm_build_kqv(
         }
         //ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
 
+        // TBQ: un-rotate FA output when V is in rotated domain
+        {
+            const ggml_type v_type = kv.v_l[il]->type;
+            if ((v_type == GGML_TYPE_TBQ3_0 || v_type == GGML_TYPE_TBQ4_0) && kv.tbq_rotation != nullptr) {
+                // FA output is in SRHT-rotated domain because V was stored rotated.
+                // Un-rotate: output = R^T * output_rot (ggml_mul_mat transposes first arg)
+                cur = ggml_mul_mat(ctx, kv.tbq_rotation, cur);
+                cb(cur, "tbq_unrotate", il);
+            }
+        }
+
         cur = ggml_reshape_2d(ctx, cur, n_embd_head_v*n_head, n_tokens);
     } else {
 
