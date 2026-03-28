@@ -310,7 +310,8 @@ static __device__ void cpy_blck_f32_tbq3_0(const char * cxi, char * cdsti) {
             }
         }
     }
-    for (int i = 0; i < 128; i++) tmp[i] *= 0.0883883f; // 1/sqrt(128)
+    // NOTE: do NOT normalize by 1/sqrt(128) here; centroids are designed for N(0,1)
+    // data, and the unnormalized SRHT output already has variance ~1 per element.
 
     // Lloyd-Max 3-bit quantize + pack
     uint8_t indices[128];
@@ -336,7 +337,24 @@ static __device__ void cpy_blck_f32_tbq3_0(const char * cxi, char * cdsti) {
         y->qs[byte_idx] |= (indices[j] << bit_pos) & 0xFF;
         if (bit_pos > 5) y->qs[byte_idx + 1] |= indices[j] >> (8 - bit_pos);
     }
-    y->norm = __float2half(norm);
+
+    // Norm correction: compute L2 norm of quantized centroids
+    float recon_sq = 0.0f;
+    for (int j = 0; j < 128; j++) {
+        int bit_offset = j * 3;
+        int byte_idx = bit_offset / 8;
+        int bit_pos  = bit_offset % 8;
+        uint16_t raw = (uint16_t)y->qs[byte_idx];
+        if (byte_idx + 1 < 48) raw |= (uint16_t)y->qs[byte_idx + 1] << 8;
+        int idx = (raw >> bit_pos) & 0x7;
+        float c = d_tbq3_cpy_centroids[idx];
+        recon_sq += c * c;
+    }
+    float recon_norm = sqrtf(recon_sq);
+    if (recon_norm < 1e-12f) recon_norm = 1e-12f;
+    // stored_norm = ||x|| / ||centroids||; dequant is centroid * stored_norm,
+    // so the reconstruction equals the original SRHT-domain values at correct scale.
+    y->norm = __float2half(norm / recon_norm);
 }
 
 static __device__ void cpy_blck_f32_tbq4_0(const char * cxi, char * cdsti) {
@@ -367,7 +385,8 @@ static __device__ void cpy_blck_f32_tbq4_0(const char * cxi, char * cdsti) {
             }
         }
     }
-    for (int i = 0; i < 128; i++) tmp[i] *= 0.0883883f;
+    // NOTE: do NOT normalize by 1/sqrt(128) here; centroids are designed for N(0,1)
+    // data, and the unnormalized SRHT output already has variance ~1 per element.
 
     // Lloyd-Max 4-bit quantize + nibble pack
     for (int j = 0; j < 64; j++) {
@@ -391,7 +410,20 @@ static __device__ void cpy_blck_f32_tbq4_0(const char * cxi, char * cdsti) {
         }
         y->qs[j] = (uint8_t)((hi << 4) | (lo & 0xf));
     }
-    y->norm = __float2half(norm);
+
+    // Norm correction: compute L2 norm of quantized centroids
+    float recon_sq = 0.0f;
+    for (int j = 0; j < 64; j++) {
+        uint8_t packed = y->qs[j];
+        float c0 = d_tbq4_cpy_centroids[packed & 0xf];
+        float c1 = d_tbq4_cpy_centroids[(packed >> 4) & 0xf];
+        recon_sq += c0 * c0 + c1 * c1;
+    }
+    float recon_norm = sqrtf(recon_sq);
+    if (recon_norm < 1e-12f) recon_norm = 1e-12f;
+    // stored_norm = ||x|| / ||centroids||; dequant is centroid * stored_norm,
+    // so the reconstruction equals the original SRHT-domain values at correct scale.
+    y->norm = __float2half(norm / recon_norm);
 }
 
 template<typename src_t, typename dst_t>
