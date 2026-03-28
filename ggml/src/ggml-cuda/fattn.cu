@@ -539,7 +539,8 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     // TBQ types: supported for head_size 128, vec-f16 decode + MMA prefill paths
     if (K->type == GGML_TYPE_TBQ3_0 || K->type == GGML_TYPE_TBQ4_0 ||
         V->type == GGML_TYPE_TBQ3_0 || V->type == GGML_TYPE_TBQ4_0) {
-        return Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128;
+        return (Q->ne[0] == 128 || Q->ne[0] == 256) &&
+               Q->ne[0] == K->ne[0] && Q->ne[0] == V->ne[0];
     }
 
     if (cc >= CC_OFFSET_AMD) {
